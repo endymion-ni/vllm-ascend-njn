@@ -4617,6 +4617,7 @@ class NPUModelRunner(GPUModelRunner):
         self._mamba_bufs = None
         self._mamba_copy_bufs = None
         self.may_add_encoder_only_layers_to_kv_cache_config()
+        self._restore_dsv4_layer_major_cache_layout(kv_cache_config)
         apply_layerwise_kv_cache_plan(kv_cache_config, self.vllm_config)
         self.maybe_add_kv_sharing_layers_to_kv_cache_groups(kv_cache_config)
         # NOTE(cmq): initialize_attn_backend must before using self.attn_groups
@@ -4708,6 +4709,110 @@ class NPUModelRunner(GPUModelRunner):
             static_forward_context=self.compilation_config.static_forward_context,
             kv_caches=kv_caches,
         )
+
+    def _restore_dsv4_layer_major_cache_layout(self, kv_cache_config: KVCacheConfig) -> None:
+        """Restore the Ascend DSV4 layout when vLLM planned block-major pages.
+
+        The generic planner may select ``BLHNC`` for mixed DSV4 page sizes.  That
+        layout reports the complete block as ``block_stride`` (for example,
+        4 MiB), while Ascend's DSA kernels require each layer's page to be
+        contiguous across blocks.  The Ascend planner already has the exact
+        tuple geometry needed for that representation; re-use it here as a
+        compatibility bridge for configs built before the platform patch was
+        applied or rebuilt by the generic rank re-planner.
+        """
+        layer_specs = self._get_layer_kv_cache_specs(kv_cache_config)
+        if not layer_specs or not any(
+            getattr(spec, "model_version", None) == "deepseek_v4"
+            for spec in layer_specs.values()
+        ):
+            return
+
+        descriptors = kv_cache_config.kv_cache_tensors
+        if not descriptors:
+            return
+
+        def _descriptor_needs_relayout(descriptor) -> bool:
+            return any(
+                descriptor.block_stride != layer_specs[layer_name].page_size_bytes
+                for layer_name in get_kv_cache_tensor_layers(descriptor)
+                if layer_name in layer_specs
+                and not is_hidden_state_cache_spec(layer_specs[layer_name])
+            )
+
+        if not any(_descriptor_needs_relayout(descriptor) for descriptor in descriptors):
+            return
+
+        # All generic descriptors refer to one block-major backing allocation.
+        # Replanning from the same number of blocks preserves the scheduler's
+        # block IDs and capacity while changing only the physical placement.
+        backing_size = max(descriptor.size for descriptor in descriptors)
+        block_stride = max(descriptor.block_stride for descriptor in descriptors)
+        if backing_size <= 0 or block_stride <= 0:
+            raise ValueError("Invalid DeepSeek-V4 KV cache descriptor geometry.")
+
+        from vllm_ascend.patch.platform.patch_kv_cache_utils import (
+            _get_deepseek_v4_cache_layout,
+            _get_kv_cache_config_deepseek_v4_main,
+        )
+
+        page_sizes, _, _, _, num_tuple_slots = _get_deepseek_v4_cache_layout(
+            kv_cache_config.kv_cache_groups
+        )
+        regular_bytes_per_block = sum(page_sizes) * num_tuple_slots
+        if regular_bytes_per_block <= 0:
+            raise ValueError("DeepSeek-V4 KV cache has no regular layer pages.")
+
+        # Exclude isolated hidden-state pages from this planner's tuple backing;
+        # they are appended below as independent contiguous regions.
+        regular_memory = kv_cache_config.num_blocks * regular_bytes_per_block
+        planned_num_blocks, planned = _get_kv_cache_config_deepseek_v4_main(
+            self.vllm_config,
+            kv_cache_config.kv_cache_groups,
+            regular_memory,
+        )
+        if planned_num_blocks != kv_cache_config.num_blocks:
+            raise ValueError(
+                "DeepSeek-V4 cache relayout changed num_blocks from "
+                f"{kv_cache_config.num_blocks} to {planned_num_blocks}."
+            )
+
+        # The planner's descriptors use the regular tuple backing size.  Keep
+        # the original allocation size so hidden-state pages retain their
+        # scheduler-assigned tail region.
+        for descriptor in planned:
+            descriptor.size = backing_size
+
+        covered = {
+            layer_name
+            for descriptor in planned
+            for layer_name in get_kv_cache_tensor_layers(descriptor)
+        }
+        hidden_names = [
+            layer_name
+            for layer_name, spec in layer_specs.items()
+            if is_hidden_state_cache_spec(spec) and layer_name not in covered
+        ]
+        hidden_offset = regular_memory
+        for layer_name in hidden_names:
+            spec = layer_specs[layer_name]
+            page_size = spec.page_size_bytes
+            planned.append(
+                type(descriptors[0])(
+                    size=backing_size,
+                    layers=[layer_name],
+                    offset=hidden_offset,
+                    layer_stride=0,
+                    block_stride=page_size,
+                )
+            )
+            hidden_offset += kv_cache_config.num_blocks * page_size
+
+        if hidden_offset > backing_size:
+            raise ValueError(
+                "DeepSeek-V4 KV cache relayout exceeds the planned backing allocation."
+            )
+        kv_cache_config.kv_cache_tensors = planned
 
     def _align_memory(self, tensor: torch.Tensor, alignment: int) -> torch.Tensor:
         data_ptr = tensor.data_ptr()
