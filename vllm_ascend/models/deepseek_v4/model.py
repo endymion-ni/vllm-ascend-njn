@@ -996,6 +996,14 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         hidden_states = self.hc_head(hidden_states, self.hc_head_fn, self.hc_head_scale, self.hc_head_base)
 
         hidden_states = self.norm(hidden_states)
+        # Capture the post-hc_head + final-norm state as the one-based
+        # ``num_hidden_layers + 1`` sentinel. Decoder captures use
+        # ``layer_idx + 1`` above, so DSV4's default [41, 42, 43, 44]
+        # request must append this fourth item after the final transform.
+        # Keep this on the last PP rank: only this rank owns the final norm
+        # and the returned hidden state.
+        if self.config.num_hidden_layers + 1 in self.aux_hidden_state_layers:
+            aux_hidden_states.append(hidden_states)
         if len(aux_hidden_states) > 0:
             return hidden_states, aux_hidden_states
         return hidden_states
