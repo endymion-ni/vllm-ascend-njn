@@ -11,6 +11,7 @@ from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.core.kv_cache_utils import _approximate_gcd, may_override_num_blocks
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
+    HiddenStateCacheSpec,
     KVCacheConfig,
     KVCacheGroupSpec,
     KVCacheSpec,
@@ -258,9 +259,14 @@ def group_and_unify_kv_cache_specs(
         return None
 
     logical_block_specs: dict[int, dict[str, KVCacheSpec]] = defaultdict(dict)
+    hidden_state_specs: dict[str, KVCacheSpec] = {}
     grouped_swa_mla_specs: dict[int, dict[str, KVCacheSpec]] = defaultdict(dict)
     for name, spec in kv_cache_spec.items():
-        if isinstance(spec, SlidingWindowMLASpec):
+        if isinstance(spec, HiddenStateCacheSpec):
+            # HiddenStateCacheSpec subclasses MLAAttentionSpec, so isolate it
+            # before the ordinary MLA/SWA grouping checks below.
+            hidden_state_specs[name] = spec
+        elif isinstance(spec, SlidingWindowMLASpec):
             grouped_swa_mla_specs[spec.block_size][name] = spec
         elif isinstance(spec, MLAAttentionSpec):
             logical_block_specs[spec.block_size][name] = spec
@@ -278,7 +284,12 @@ def group_and_unify_kv_cache_specs(
         assert uniform_spec is not None
         swa_uniform_specs.append(uniform_spec)
 
-    return [*mla_uniform_specs, *swa_uniform_specs]
+    grouped = [*mla_uniform_specs, *swa_uniform_specs]
+    if hidden_state_specs:
+        hidden_uniform = UniformTypeKVCacheSpecs.from_specs(hidden_state_specs)
+        assert hidden_uniform is not None
+        grouped.append(hidden_uniform)
+    return grouped
 
 
 def _get_kv_cache_groups_uniform_groups(
@@ -316,14 +327,23 @@ def _get_kv_cache_groups_uniform_groups(
     # The other uniform KV cache specs will be similarly partitioned into layer tuples.
     # Say we have 21 SWA layers, all with the same page size, then we will have "21"
     # layer tuples.
-    num_layer_tuples_per_group: list[int] = [_get_max_layers_per_page_size(g_spec) for g_spec in grouped_specs]
+    hidden_specs = [
+        spec
+        for spec in grouped_specs[2:]
+        if all(
+            isinstance(layer_spec, HiddenStateCacheSpec)
+            for layer_spec in spec.kv_cache_specs.values()
+        )
+    ]
+    swa_mla_specs = [spec for spec in grouped_specs[2:] if spec not in hidden_specs]
+    num_layer_tuples_per_group: list[int] = [
+        _get_max_layers_per_page_size(g_spec)
+        for g_spec in grouped_specs[:2] + swa_mla_specs
+    ]
     # Choose `num_layer_tuples` to minimize total padding across groups.
     num_layer_tuples = _approximate_gcd(num_layer_tuples_per_group, lower_bound=num_layer_tuples_per_group[0])
     # Round up to the nearest multiple of `num_layer_tuples` (i.e., padding)
     num_layer_tuples_per_group = [round_up(x, num_layer_tuples) for x in num_layer_tuples_per_group]
-
-    # TODO(cmq): this is not general enough
-    swa_mla_specs = grouped_specs[2:]
 
     assert all(
         isinstance(spec, SlidingWindowMLASpec) for group in swa_mla_specs for spec in group.kv_cache_specs.values()
@@ -376,7 +396,15 @@ def _get_kv_cache_groups_uniform_groups(
                 )
             )
 
-    return [full_mla_group, full_mla_c128_group, *swa_mla_groups]
+    groups = [full_mla_group, full_mla_c128_group, *swa_mla_groups]
+    for hidden_spec in hidden_specs:
+        groups.append(
+            KVCacheGroupSpec(
+                layer_names=list(hidden_spec.kv_cache_specs.keys()),
+                kv_cache_spec=hidden_spec,
+            )
+        )
+    return groups
 
 
 def _get_max_layers_per_page_size(spec: UniformTypeKVCacheSpecs) -> int:
@@ -428,12 +456,26 @@ def _get_deepseek_v4_cache_layout(
     assert isinstance(full_mla_spec, UniformTypeKVCacheSpecs)
     page_sizes = sorted(_page_sizes(full_mla_spec))
 
+    # Keep the extraction cache outside the regular DSV4 tuple backing. It has
+    # its own block table and is appended as a contiguous tail allocation.
+    def _is_hidden_group(group: KVCacheGroupSpec) -> bool:
+        group_spec = group.kv_cache_spec
+        if isinstance(group_spec, HiddenStateCacheSpec):
+            return True
+        nested_specs = getattr(group_spec, "kv_cache_specs", None)
+        return bool(nested_specs) and all(
+            isinstance(spec, HiddenStateCacheSpec)
+            for spec in nested_specs.values()
+        )
+
+    regular_groups = [group for group in kv_cache_groups if not _is_hidden_group(group)]
+
     # Pre-bucket each group's layers by page_size (registration order within
     # bucket). bucketed[g_idx][page_size] = [layer_name, ...].
     mtp_layer_names = []
     mtp_page_size = 0
     bucketed: list[dict[int, list[str]]] = []
-    for group in kv_cache_groups:
+    for group in regular_groups:
         assert isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
         specs = group.kv_cache_spec.kv_cache_specs
         b: dict[int, list[str]] = defaultdict(list)
@@ -454,6 +496,26 @@ def _get_deepseek_v4_cache_layout(
     return page_sizes, bucketed, mtp_layer_names, mtp_page_size, num_layer_tuples
 
 
+def _get_deepseek_v4_hidden_state_page_bytes(
+    kv_cache_groups: list[KVCacheGroupSpec],
+) -> int:
+    total = 0
+    for group in kv_cache_groups:
+        group_spec = group.kv_cache_spec
+        if isinstance(group_spec, HiddenStateCacheSpec):
+            total += len(group.layer_names) * group_spec.page_size_bytes
+            continue
+        nested_specs = getattr(group_spec, "kv_cache_specs", None)
+        if nested_specs and all(
+            isinstance(spec, HiddenStateCacheSpec)
+            for spec in nested_specs.values()
+        ):
+            total += sum(
+                nested_specs[name].page_size_bytes for name in group.layer_names
+            )
+    return total
+
+
 def _get_kv_cache_config_deepseek_v4_main(
     vllm_config: VllmConfig,
     kv_cache_groups: list[KVCacheGroupSpec],
@@ -469,12 +531,30 @@ def _get_kv_cache_config_deepseek_v4_main(
         num_tuple_slots,
     ) = _get_deepseek_v4_cache_layout(kv_cache_groups)
 
+    hidden_specs: list[tuple[str, HiddenStateCacheSpec]] = []
+    for group in kv_cache_groups:
+        group_spec = group.kv_cache_spec
+        if isinstance(group_spec, HiddenStateCacheSpec):
+            hidden_specs.extend((name, group_spec) for name in group.layer_names)
+        else:
+            nested_specs = getattr(group_spec, "kv_cache_specs", None)
+            if nested_specs and all(
+                isinstance(spec, HiddenStateCacheSpec)
+                for spec in nested_specs.values()
+            ):
+                hidden_specs.extend(
+                    (name, nested_specs[name]) for name in group.layer_names
+                )
+
     bytes_per_tuple = sum(page_sizes)
-    num_blocks = available_memory // (bytes_per_tuple * num_tuple_slots)
+    hidden_bytes_per_block = sum(spec.page_size_bytes for _, spec in hidden_specs)
+    bytes_per_block = bytes_per_tuple * num_tuple_slots + hidden_bytes_per_block
+    num_blocks = available_memory // bytes_per_block
     num_blocks = may_override_num_blocks(vllm_config, num_blocks)
 
     tuple_stride = bytes_per_tuple * num_blocks
-    backing_size = tuple_stride * num_tuple_slots
+    regular_backing_size = tuple_stride * num_tuple_slots
+    backing_size = regular_backing_size + hidden_bytes_per_block * num_blocks
 
     # Within every tuple slot, page-size buckets are placed consecutively.
     page_offsets: dict[int, int] = {}
@@ -518,6 +598,19 @@ def _get_kv_cache_config_deepseek_v4_main(
             )
         )
 
+    hidden_offset = regular_backing_size
+    for layer_name, spec in hidden_specs:
+        tensors.append(
+            KVCacheTensor(
+                size=backing_size,
+                layers=[layer_name],
+                offset=hidden_offset,
+                layer_stride=0,
+                block_stride=spec.page_size_bytes,
+            )
+        )
+        hidden_offset += spec.page_size_bytes * num_blocks
+
     return num_blocks, tensors
 
 
@@ -556,7 +649,10 @@ def _ascend_pool_bytes_per_block(kv_cache_groups: list[KVCacheGroupSpec]) -> int
         return _orig_pool_bytes_per_block(kv_cache_groups)
 
     page_sizes, _, _, _, num_layer_tuples = _get_deepseek_v4_cache_layout(kv_cache_groups)
-    return sum(page_sizes) * num_layer_tuples
+    return (
+        sum(page_sizes) * num_layer_tuples
+        + _get_deepseek_v4_hidden_state_page_bytes(kv_cache_groups)
+    )
 
 
 def _ascend_max_memory_usage_bytes_from_groups(
@@ -580,11 +676,26 @@ def _ascend_max_memory_usage_bytes_from_groups(
         for group in kv_cache_groups
         if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
     )
-    return sum(
+    regular_memory = sum(
         num_layer_tuples * group.kv_cache_spec.max_memory_usage_pages(vllm_config) * layer_tuple_bytes
         for group in kv_cache_groups
         if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
+        and not all(
+            isinstance(spec, HiddenStateCacheSpec)
+            for spec in group.kv_cache_spec.kv_cache_specs.values()
+        )
     )
+    hidden_memory = sum(
+        spec.max_memory_usage_bytes(vllm_config)
+        for group in kv_cache_groups
+        if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
+        and all(
+            isinstance(spec, HiddenStateCacheSpec)
+            for spec in group.kv_cache_spec.kv_cache_specs.values()
+        )
+        for spec in group.kv_cache_spec.kv_cache_specs.values()
+    )
+    return regular_memory + hidden_memory
 
 
 def _get_glm5_next_kv_cache_groups(

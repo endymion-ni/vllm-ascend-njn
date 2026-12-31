@@ -4763,9 +4763,10 @@ class NPUModelRunner(GPUModelRunner):
         if regular_bytes_per_block <= 0:
             raise ValueError("DeepSeek-V4 KV cache has no regular layer pages.")
 
-        # Exclude isolated hidden-state pages from this planner's tuple backing;
-        # they are appended below as independent contiguous regions.
-        regular_memory = kv_cache_config.num_blocks * regular_bytes_per_block
+        # Replan against the complete original backing, including any
+        # isolated hidden-state tail pages. The planner accounts for those
+        # pages separately while preserving the regular tuple offsets.
+        regular_memory = kv_cache_config.num_blocks * block_stride
         planned_num_blocks, planned = _get_kv_cache_config_deepseek_v4_main(
             self.vllm_config,
             kv_cache_config.kv_cache_groups,
